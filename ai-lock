@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Cooperative file edits for several AI agents in one project. No daemon, no hooks."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+
+TOOL = Path(__file__).resolve()
+ROOT = TOOL.parents[1]
+LOCKS = ROOT / ".ai-locks"
+
+
+def owner_label(value):
+    if not (1 <= len(value) <= 40 and value.isascii()
+            and value.replace("-", "").replace("_", "").isalnum()):
+        raise argparse.ArgumentTypeError("use letters, digits, hyphens or underscores")
+    return value
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def target(name):
+    raw = Path(name)
+    if raw.is_symlink():
+        raise ValueError("no symlink targets")
+    path = raw.resolve()
+    if not path.is_relative_to(ROOT) or not path.parent.is_dir():
+        raise ValueError("expected an existing parent inside the active project")
+    if any(part.casefold() == ".ai-locks" for part in path.parts):
+        raise ValueError("reserved lock storage")
+    return path
+
+
+def open_lock(path, create=False):
+    flags = os.O_NOFOLLOW | (os.O_RDWR | os.O_CREAT if create else os.O_RDONLY)
+    fd = os.open(path, flags, 0o600)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+        os.close(fd)
+        raise ValueError("unsafe lock file")
+    return os.fdopen(fd, "r+b" if create else "rb", buffering=0)
+
+
+@contextmanager
+def locked(path, args):
+    LOCKS.mkdir(mode=0o700, exist_ok=True)
+    if LOCKS.is_symlink() or LOCKS.stat().st_uid != os.getuid():
+        raise ValueError("unsafe lock directory")
+    # Some file systems ignore case. The lock file outlives replacements of the target.
+    key = digest(str(path).casefold().encode())
+    with open_lock(LOCKS / key, True) as handle:
+        end = time.monotonic() + args.wait
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    raise TimeoutError(f"busy: {path}")
+                time.sleep(0.025)
+        handle.truncate(0)
+        handle.write(json.dumps([args.owner, os.getpid(), time.time(), str(path)]).encode())
+        try:
+            yield handle
+        finally:
+            handle.truncate(0)
+
+
+def status():
+    if LOCKS.is_symlink():
+        raise ValueError("unsafe lock directory")
+    print("OWNER PID AGE FILE")
+    for entry in LOCKS.glob("?" * 64):
+        with open_lock(entry) as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                try:
+                    owner, pid, start, name = json.loads(handle.read(8192))
+                    print(owner, pid, f"{time.time()-start:.1f}s", name)
+                except (ValueError, TypeError):
+                    print("busy", entry.name)
+
+
+def snapshot(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "missing", b"", None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+        raise ValueError("expected a single-link regular file owned by you")
+    data = path.read_bytes()
+    return digest(data), data, stat.S_IMODE(info.st_mode)
+
+
+def edit(path, args):
+    changes = json.load(sys.stdin)
+    if not isinstance(changes, list) or not changes:
+        raise ValueError("expected a nonempty list of replacements")
+    with locked(path, args):
+        version, data, mode = snapshot(path)
+        if version != args.version:
+            raise ValueError("file changed; read again and review the edit")
+        content = data.decode()
+        for pair in changes:
+            if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(s, str) for s in pair):
+                raise ValueError("expected [old, new] strings")
+            old, new = pair
+            if content.count(old) != 1:
+                raise ValueError("expected one exact match")
+            content = content.replace(old, new, 1)
+        output = content.encode()
+        if output == data and mode is not None:
+            return
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".ai-edit-", delete=False) as f:
+                tmp = Path(f.name)
+                f.write(output)
+                f.flush()
+                if mode is None:
+                    umask = os.umask(0)
+                    os.umask(umask)
+                    mode = 0o666 & ~umask
+                os.fchmod(f.fileno(), mode)
+                os.fsync(f.fileno())
+            if snapshot(path)[0] != version:
+                raise ValueError("changed during edit")
+            os.replace(tmp, path)
+            tmp = None
+            if snapshot(path)[0] != digest(output):
+                raise ValueError("post-write verification failed")
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--owner", type=owner_label, default="manual")
+    parser.add_argument("--wait", type=int, choices=range(61), metavar="0..60", default=2)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("status")
+    for name in ("read", "edit", "git"):
+        cmd = commands.add_parser(name)
+        cmd.add_argument("path")
+        if name == "edit":
+            cmd.add_argument("version")
+        if name == "git":
+            cmd.add_argument("arguments", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if TOOL.parent.name != ".ai-tools":
+        raise ValueError("copy this file to PROJECT/.ai-tools/ai-lock and run it from there")
+    if args.action == "status":
+        return status()
+    path = target(args.path)
+    if path == ROOT and args.action != "git":
+        raise ValueError("select a file or repository within the project")
+    if args.action == "read":
+        version, data, _ = snapshot(path)
+        sys.stdout.buffer.write(version.encode() + b"\n" + data)
+    elif args.action == "edit":
+        edit(path, args)
+    else:
+        common = subprocess.check_output(
+            ["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            text=True).strip()
+        with locked(target(common), args) as handle:
+            return subprocess.call(["git", "-C", path, *args.arguments], pass_fds=(handle.fileno(),))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"ai-lock: {error}")
